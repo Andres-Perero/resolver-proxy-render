@@ -1,7 +1,8 @@
 /**
- * Resolve + proxy (Render / VPS — mismo IP)
+ * Resolve + proxy (Render)
  * GET /api/voe?url=
- * GET /api/lulu?url=   (luluvdo / lulustream)
+ * GET /api/lulu?url=          → JSON (+ intenta prefetch m3u8)
+ * GET /play/lulu?url=         → m3u8 reescrito (resolve+fetch en 1 request)
  * GET /proxy?url=
  * GET /health
  */
@@ -11,6 +12,7 @@ import { Buffer } from 'buffer';
 import { Readable } from 'stream';
 
 const app = express();
+app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
@@ -35,10 +37,15 @@ app.use((req, res, next) => {
 });
 
 function originOf(req) {
-  return `${req.protocol}://${req.get('host')}`;
+  const host = req.get('x-forwarded-host') || req.get('host');
+  // Siempre https en onrender.com
+  if (String(host).includes('onrender.com')) return `https://${host}`;
+  const proto = (req.get('x-forwarded-proto') || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}`;
 }
 
-/* ── VOE decode ── */
 function voeDecode(ct, luts) {
   let txt = '';
   for (const ch of ct) {
@@ -57,74 +64,6 @@ function voeDecode(ct, luts) {
   return JSON.parse(Buffer.from(reversed + pad2, 'base64').toString('utf8'));
 }
 
-function extractId(url, re) {
-  const m = String(url).match(re);
-  return m ? m[1] : null;
-}
-
-async function resolveVoe(embedUrl) {
-  const id = extractId(embedUrl, /\/e\/([a-z0-9]+)/i);
-  const tryUrls = [];
-  if (embedUrl) tryUrls.push(embedUrl);
-  if (id) {
-    for (const base of VOE_MIRRORS) {
-      const u = `${base}/e/${id}`;
-      if (!tryUrls.includes(u)) tryUrls.push(u);
-    }
-  }
-  let html = null;
-  let finalPageUrl = embedUrl;
-  for (const tryUrl of tryUrls) {
-    try {
-      const r = await fetch(tryUrl, {
-        headers: {
-          'User-Agent': UA,
-          Accept: 'text/html',
-          Referer: 'https://voe.sx/',
-        },
-        redirect: 'follow',
-      });
-      if (!r.ok) continue;
-      const text = await r.text();
-      if (text.length > 5000 && !text.includes('Just a moment')) {
-        html = text;
-        finalPageUrl = r.url || tryUrl;
-        break;
-      }
-    } catch (_) {}
-  }
-  if (!html || html.length < 1000) {
-    return { success: false, error: 'No se pudo cargar VOE' };
-  }
-  let ctMatch = html.match(
-    /<script[^>]*type=["']application\/json["'][^>]*>\s*\[\s*"([^"]+)"\s*\]\s*<\/script>/is
-  );
-  if (!ctMatch) ctMatch = html.match(/json">\["([^"]+)"]<\/script>/i);
-  if (!ctMatch) return { success: false, error: 'Payload VOE no encontrado' };
-  let data;
-  try {
-    data = voeDecode(ctMatch[1], DEFAULT_LUTS);
-  } catch (e) {
-    return { success: false, error: 'Decode VOE: ' + e.message };
-  }
-  const hls = data.source || null;
-  const mp4 = data.direct_access_url || null;
-  if (!hls && !mp4) return { success: false, error: 'Sin URL', keys: Object.keys(data) };
-  return {
-    success: true,
-    url: hls || mp4,
-    mp4,
-    type: (hls || '').includes('.m3u8') ? 'hls' : 'mp4',
-    title: data.title || null,
-    thumbnail: data.thumbnail || null,
-    file_code: data.file_code || null,
-    source: 'voe',
-    page: finalPageUrl,
-    prefer: mp4 ? 'mp4' : 'hls',
-  };
-}
-
-/* ── Lulu / LuluVDO / LuluStream (packed JW) ── */
 function packerToString(n, base) {
   const alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
   if (n === 0) return '0';
@@ -146,12 +85,64 @@ function unpackPacker(source) {
   const c = parseInt(mm[3], 10);
   const k = mm[4].split('|');
   for (let i = c - 1; i >= 0; i--) {
-    if (k[i]) {
-      const token = packerToString(i, a);
-      p = p.replace(new RegExp('\\b' + token + '\\b', 'g'), k[i]);
-    }
+    if (k[i]) p = p.replace(new RegExp('\\b' + packerToString(i, a) + '\\b', 'g'), k[i]);
   }
   return p;
+}
+
+async function resolveVoe(embedUrl) {
+  const id = (String(embedUrl).match(/\/e\/([a-z0-9]+)/i) || [])[1];
+  const tryUrls = [embedUrl];
+  if (id) {
+    for (const base of VOE_MIRRORS) {
+      const u = `${base}/e/${id}`;
+      if (!tryUrls.includes(u)) tryUrls.push(u);
+    }
+  }
+  let html = null;
+  let finalPageUrl = embedUrl;
+  for (const tryUrl of tryUrls) {
+    try {
+      const r = await fetch(tryUrl, {
+        headers: { 'User-Agent': UA, Accept: 'text/html', Referer: 'https://voe.sx/' },
+        redirect: 'follow',
+      });
+      if (!r.ok) continue;
+      const text = await r.text();
+      if (text.length > 5000 && !text.includes('Just a moment')) {
+        html = text;
+        finalPageUrl = r.url || tryUrl;
+        break;
+      }
+    } catch (_) {}
+  }
+  if (!html || html.length < 1000) return { success: false, error: 'No se pudo cargar VOE' };
+  let ctMatch = html.match(
+    /<script[^>]*type=["']application\/json["'][^>]*>\s*\[\s*"([^"]+)"\s*\]\s*<\/script>/is
+  );
+  if (!ctMatch) ctMatch = html.match(/json">\["([^"]+)"]<\/script>/i);
+  if (!ctMatch) return { success: false, error: 'Payload VOE no encontrado' };
+  let data;
+  try {
+    data = voeDecode(ctMatch[1], DEFAULT_LUTS);
+  } catch (e) {
+    return { success: false, error: 'Decode VOE: ' + e.message };
+  }
+  const hls = data.source || null;
+  const mp4 = data.direct_access_url || null;
+  if (!hls && !mp4) return { success: false, error: 'Sin URL' };
+  return {
+    success: true,
+    url: hls || mp4,
+    mp4,
+    type: (hls || '').includes('.m3u8') ? 'hls' : 'mp4',
+    title: data.title || null,
+    thumbnail: data.thumbnail || null,
+    file_code: data.file_code || null,
+    source: 'voe',
+    page: finalPageUrl,
+    prefer: mp4 ? 'mp4' : 'hls',
+  };
 }
 
 async function resolveLulu(embedUrl) {
@@ -159,36 +150,47 @@ async function resolveLulu(embedUrl) {
     headers: {
       'User-Agent': UA,
       Accept: 'text/html,application/xhtml+xml',
-      'Accept-Language': 'en-US,en;q=0.9',
       Referer: 'https://luluvdo.com/',
     },
     redirect: 'follow',
   });
-  if (!r.ok) return { success: false, error: 'HTTP ' + r.status };
+  if (!r.ok) return { success: false, error: 'HTTP ' + r.status + ' al cargar embed' };
   const html = await r.text();
-  if (html.length < 500) return { success: false, error: 'HTML vacío' };
-
   const start = html.indexOf('eval(function(p,a,c,k,e,d)');
-  if (start < 0) return { success: false, error: 'No packed JW script' };
+  if (start < 0) return { success: false, error: 'No packed JW' };
   const end = html.indexOf(".split('|')))", start);
   if (end < 0) return { success: false, error: 'Packer incompleto' };
-  const packed = html.slice(start, end + ".split('|')))".length);
-
-  let unpacked;
-  try {
-    unpacked = unpackPacker(packed);
-  } catch (e) {
-    return { success: false, error: 'Unpack: ' + e.message };
-  }
-
+  const unpacked = unpackPacker(html.slice(start, end + ".split('|')))".length));
   let m = unpacked.match(/file:"(https?:\/\/[^"]+\.m3u8[^"]*)"/);
   if (!m) m = unpacked.match(/(https?:\/\/[^\s"']+\.m3u8[^\s"']*)/);
-  if (!m) return { success: false, error: 'm3u8 no encontrado en setup' };
+  if (!m) return { success: false, error: 'm3u8 no encontrado' };
 
   const streamUrl = m[1];
   const titleM = html.match(/<title>([^<]+)/i);
   const thumbM = html.match(/og:image"\s+content="([^"]+)"/i);
-  const codeM = embedUrl.match(/\/e\/([a-z0-9]+)/i);
+  const codeM = String(embedUrl).match(/\/e\/([a-z0-9]+)/i);
+
+  // Prefetch en la MISMA request (mismo egress) para validar token
+  let playlist_ok = false;
+  let playlist_status = null;
+  try {
+    const pr = await fetch(streamUrl, {
+      headers: {
+        'User-Agent': UA,
+        Referer: 'https://luluvdo.com/',
+        Origin: 'https://luluvdo.com',
+        Accept: '*/*',
+      },
+    });
+    playlist_status = pr.status;
+    playlist_ok = pr.ok;
+    if (pr.ok) {
+      // consume lightly
+      await pr.text();
+    }
+  } catch (e) {
+    playlist_status = 0;
+  }
 
   return {
     success: true,
@@ -201,6 +203,8 @@ async function resolveLulu(embedUrl) {
     source: 'lulu-packer',
     page: r.url || embedUrl,
     prefer: 'hls',
+    playlist_ok,
+    playlist_status,
   };
 }
 
@@ -244,6 +248,19 @@ function rewriteM3u8(body, baseUrl, proxyOrigin) {
     .join('\n');
 }
 
+async function fetchUpstream(target, req) {
+  const { referer, origin } = pickReferer(target);
+  const headers = {
+    'User-Agent': UA,
+    Referer: referer,
+    Origin: origin,
+    Accept: '*/*',
+    'Accept-Encoding': 'identity',
+  };
+  if (req && req.headers.range) headers.Range = req.headers.range;
+  return fetch(target, { method: 'GET', headers, redirect: 'follow' });
+}
+
 app.get('/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({
@@ -263,6 +280,7 @@ app.get('/api/voe', async (req, res) => {
     const o = originOf(req);
     if (result.mp4) result.proxied_mp4 = o + '/proxy?url=' + encodeURIComponent(result.mp4);
     result.proxied = o + '/proxy?url=' + encodeURIComponent(result.url);
+    // play endpoint for voe hls if needed later
     return res.json(result);
   } catch (e) {
     return res.status(500).json({ success: false, error: e.message });
@@ -277,9 +295,47 @@ app.get('/api/lulu', async (req, res) => {
     if (!result.success) return res.status(502).json(result);
     const o = originOf(req);
     result.proxied = o + '/proxy?url=' + encodeURIComponent(result.url);
+    // Manifest en 1 hop (recomendado)
+    result.play = o + '/play/lulu?url=' + encodeURIComponent(String(embed));
     return res.json(result);
   } catch (e) {
     return res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/**
+ * Resolve embed + descarga master.m3u8 en LA MISMA request,
+ * reescribe segmentos al /proxy y devuelve el playlist.
+ * Evita 403 por IP distinta entre /api/lulu y /proxy.
+ */
+app.get('/play/lulu', async (req, res) => {
+  const embed = req.query.url;
+  if (!embed) return res.status(400).type('text').send('Falta ?url=');
+
+  try {
+    const resolved = await resolveLulu(String(embed));
+    if (!resolved.success) {
+      return res.status(502).type('text').send(resolved.error || 'resolve fail');
+    }
+
+    const upstream = await fetchUpstream(resolved.url, req);
+    if (!upstream.ok) {
+      const t = await upstream.text().catch(() => '');
+      return res
+        .status(upstream.status)
+        .type('text')
+        .send(`Upstream playlist ${upstream.status}: ${t.slice(0, 200)}`);
+    }
+
+    const text = await upstream.text();
+    const rewritten = rewriteM3u8(text, resolved.url, originOf(req));
+    cors(res);
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return res.send(rewritten);
+  } catch (e) {
+    return res.status(500).type('text').send('play/lulu error: ' + e.message);
   }
 });
 
@@ -293,21 +349,14 @@ app.get('/proxy', async (req, res) => {
     return res.status(400).send('URL inválida');
   }
 
-  const { referer, origin } = pickReferer(targetUrl.href);
-  const headers = {
-    'User-Agent': UA,
-    Referer: referer,
-    Origin: origin,
-    Accept: '*/*',
-    'Accept-Encoding': 'identity',
-  };
-  if (req.headers.range) headers.Range = req.headers.range;
-
   try {
-    const upstream = await fetch(targetUrl.href, { method: 'GET', headers, redirect: 'follow' });
+    const upstream = await fetchUpstream(targetUrl.href, req);
     if (!upstream.ok && upstream.status !== 206) {
       const errText = await upstream.text().catch(() => '');
-      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${errText.slice(0, 200)}`);
+      return res
+        .status(upstream.status)
+        .type('text')
+        .send(`Upstream ${upstream.status}: ${errText.slice(0, 200)}`);
     }
 
     const ct = (upstream.headers.get('content-type') || '').toLowerCase();
@@ -347,7 +396,7 @@ app.get('/proxy', async (req, res) => {
 
 app.get('/', (_req, res) => {
   res.type('text').send(
-    'resolver-proxy-render\n\n/api/voe?url=\n/api/lulu?url=\n/proxy?url=\n/health\n'
+    'resolver-proxy-render\n\n/api/voe?url=\n/api/lulu?url=\n/play/lulu?url=  (m3u8 directo)\n/proxy?url=\n/health\n'
   );
 });
 
