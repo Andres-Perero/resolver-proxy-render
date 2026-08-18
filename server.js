@@ -1,8 +1,10 @@
 /**
  * Resolve + proxy (Render)
  * GET /api/voe?url=
- * GET /api/lulu?url=          → JSON (+ intenta prefetch m3u8)
- * GET /play/lulu?url=         → m3u8 reescrito (resolve+fetch en 1 request)
+ * GET /api/lulu?url=
+ * GET /api/hgcloud?url=   (hgcloud / hanerix / streamhg / hlswish family)
+ * GET /play/lulu?url=
+ * GET /play/hgcloud?url=
  * GET /proxy?url=
  * GET /health
  */
@@ -19,6 +21,15 @@ const UA =
 
 const VOE_MIRRORS = ['https://rebeccapracticeloss.com', 'https://voe.sx'];
 const DEFAULT_LUTS = ['@$', '^^', '~@', '%?', '*~', '!!', '#&'];
+
+// StreamHG / HLSWish / HGCloud mirrors
+const HG_MIRRORS = [
+  'https://hanerix.com',
+  'https://huntrexus.com',
+  'https://streamhg.com',
+  'https://hlswish.com',
+  'https://hgcloud.to',
+];
 
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -38,7 +49,6 @@ app.use((req, res, next) => {
 
 function originOf(req) {
   const host = req.get('x-forwarded-host') || req.get('host');
-  // Siempre https en onrender.com
   if (String(host).includes('onrender.com')) return `https://${host}`;
   const proto = (req.get('x-forwarded-proto') || req.protocol || 'https')
     .split(',')[0]
@@ -90,8 +100,13 @@ function unpackPacker(source) {
   return p;
 }
 
+function extractId(url) {
+  const m = String(url).match(/\/e\/([a-z0-9]+)/i);
+  return m ? m[1] : null;
+}
+
 async function resolveVoe(embedUrl) {
-  const id = (String(embedUrl).match(/\/e\/([a-z0-9]+)/i) || [])[1];
+  const id = extractId(embedUrl);
   const tryUrls = [embedUrl];
   if (id) {
     for (const base of VOE_MIRRORS) {
@@ -149,12 +164,12 @@ async function resolveLulu(embedUrl) {
   const r = await fetch(embedUrl, {
     headers: {
       'User-Agent': UA,
-      Accept: 'text/html,application/xhtml+xml',
+      Accept: 'text/html',
       Referer: 'https://luluvdo.com/',
     },
     redirect: 'follow',
   });
-  if (!r.ok) return { success: false, error: 'HTTP ' + r.status + ' al cargar embed' };
+  if (!r.ok) return { success: false, error: 'HTTP ' + r.status };
   const html = await r.text();
   const start = html.indexOf('eval(function(p,a,c,k,e,d)');
   if (start < 0) return { success: false, error: 'No packed JW' };
@@ -164,47 +179,125 @@ async function resolveLulu(embedUrl) {
   let m = unpacked.match(/file:"(https?:\/\/[^"]+\.m3u8[^"]*)"/);
   if (!m) m = unpacked.match(/(https?:\/\/[^\s"']+\.m3u8[^\s"']*)/);
   if (!m) return { success: false, error: 'm3u8 no encontrado' };
-
-  const streamUrl = m[1];
   const titleM = html.match(/<title>([^<]+)/i);
   const thumbM = html.match(/og:image"\s+content="([^"]+)"/i);
-  const codeM = String(embedUrl).match(/\/e\/([a-z0-9]+)/i);
+  const codeM = extractId(embedUrl);
+  return {
+    success: true,
+    url: m[1],
+    type: 'hls',
+    title: titleM ? titleM[1].replace(/\s+/g, ' ').trim() : null,
+    thumbnail: thumbM ? thumbM[1] : null,
+    file_code: codeM,
+    source: 'lulu-packer',
+    page: r.url || embedUrl,
+    prefer: 'hls',
+  };
+}
 
-  // Prefetch en la MISMA request (mismo egress) para validar token
-  let playlist_ok = false;
-  let playlist_status = null;
-  try {
-    const pr = await fetch(streamUrl, {
-      headers: {
-        'User-Agent': UA,
-        Referer: 'https://luluvdo.com/',
-        Origin: 'https://luluvdo.com',
-        Accept: '*/*',
-      },
-    });
-    playlist_status = pr.status;
-    playlist_ok = pr.ok;
-    if (pr.ok) {
-      // consume lightly
-      await pr.text();
+/** StreamHG / HGCloud / Hanerix / HLSWish */
+async function resolveHgcloud(embedUrl) {
+  const id = extractId(embedUrl);
+  const tryUrls = [];
+  if (embedUrl && !String(embedUrl).includes('hgcloud.to')) tryUrls.push(embedUrl);
+  // hgcloud.to solo muestra loader JS → ir directo a espejos
+  if (id) {
+    for (const base of HG_MIRRORS) {
+      if (base.includes('hgcloud')) continue;
+      const u = `${base}/e/${id}`;
+      if (!tryUrls.includes(u)) tryUrls.push(u);
     }
-  } catch (e) {
-    playlist_status = 0;
   }
+  if (embedUrl) tryUrls.push(embedUrl);
+
+  let html = null;
+  let finalPageUrl = embedUrl;
+  let usedReferer = 'https://hanerix.com/';
+
+  for (const tryUrl of tryUrls) {
+    try {
+      const host = new URL(tryUrl).origin;
+      const r = await fetch(tryUrl, {
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml',
+          Referer: host + '/',
+        },
+        redirect: 'follow',
+      });
+      if (!r.ok) continue;
+      const text = await r.text();
+      // loader page de hgcloud es corta
+      if (text.length < 2000) continue;
+      if (!text.includes('eval(function')) continue;
+      html = text;
+      finalPageUrl = r.url || tryUrl;
+      usedReferer = host + '/';
+      break;
+    } catch (_) {}
+  }
+
+  if (!html) {
+    return {
+      success: false,
+      error: 'No se pudo cargar embed StreamHG/HGCloud (espejos fallaron)',
+    };
+  }
+
+  const start = html.indexOf('eval(function(p,a,c,k,e,d)');
+  if (start < 0) return { success: false, error: 'No packed JW' };
+  const end = html.indexOf(".split('|')))", start);
+  if (end < 0) return { success: false, error: 'Packer incompleto' };
+
+  let unpacked;
+  try {
+    unpacked = unpackPacker(html.slice(start, end + ".split('|')))".length));
+  } catch (e) {
+    return { success: false, error: 'Unpack: ' + e.message };
+  }
+
+  // links.hls2 / hls3 / file:"..."
+  let streamUrl = null;
+  const hls2 = unpacked.match(/"hls2"\s*:\s*"(https?:\/\/[^"]+)"/);
+  const hls3 = unpacked.match(/"hls3"\s*:\s*"(https?:\/\/[^"]+)"/);
+  const hls4 = unpacked.match(/"hls4"\s*:\s*"(https?:\/\/[^"]+)"/);
+  const fileM = unpacked.match(/file:"(https?:\/\/[^"]+\.m3u8[^"]*)"/);
+  // prioridad como el player: hls4 || hls3 || hls2
+  streamUrl =
+    (hls4 && hls4[1]) ||
+    (hls3 && hls3[1]) ||
+    (hls2 && hls2[1]) ||
+    (fileM && fileM[1]) ||
+    null;
+
+  // hls3 a veces es .txt — preferir m3u8
+  if (streamUrl && streamUrl.includes('.txt') && hls2) {
+    streamUrl = hls2[1];
+  }
+  if (!streamUrl) {
+    const any = unpacked.match(/(https?:\/\/[^\s"']+\.m3u8[^\s"']*)/);
+    streamUrl = any ? any[1] : null;
+  }
+  if (!streamUrl) {
+    return { success: false, error: 'm3u8 no encontrado en setup' };
+  }
+
+  const titleM = html.match(/<title>([^<]+)/i);
+  const thumbM =
+    unpacked.match(/image:"(https?:\/\/[^"]+)"/) ||
+    html.match(/og:image"\s+content="([^"]+)"/i);
 
   return {
     success: true,
     url: streamUrl,
-    mp4: null,
     type: 'hls',
     title: titleM ? titleM[1].replace(/\s+/g, ' ').trim() : null,
     thumbnail: thumbM ? thumbM[1] : null,
-    file_code: codeM ? codeM[1] : null,
-    source: 'lulu-packer',
-    page: r.url || embedUrl,
+    file_code: id,
+    source: 'streamhg-packer',
+    page: finalPageUrl,
     prefer: 'hls',
-    playlist_ok,
-    playlist_status,
+    referer: usedReferer,
   };
 }
 
@@ -212,15 +305,30 @@ function pickReferer(targetUrl) {
   try {
     const u = new URL(targetUrl);
     const h = u.hostname.toLowerCase();
+    const full = targetUrl.toLowerCase();
     if (h.includes('cloudwindow') || h.includes('voe') || h.includes('rebeccapracticeloss')) {
       return { referer: 'https://rebeccapracticeloss.com/', origin: 'https://rebeccapracticeloss.com' };
     }
-    if (h.includes('tnmr') || h.includes('lulu') || targetUrl.includes('/hls2/')) {
+    if (h.includes('tnmr') || h.includes('lulu') || full.includes('/hls2/') && h.includes('lulu')) {
       return { referer: 'https://luluvdo.com/', origin: 'https://luluvdo.com' };
+    }
+    if (
+      h.includes('premilkyway') ||
+      h.includes('tnmr') ||
+      h.includes('streamhg') ||
+      h.includes('hlswish') ||
+      h.includes('hanerix') ||
+      h.includes('huntrexus') ||
+      h.includes('dohaxe') ||
+      h.includes('internetsecurity') ||
+      full.includes('/hls2/') ||
+      full.includes('/hls3/')
+    ) {
+      return { referer: 'https://hanerix.com/', origin: 'https://hanerix.com' };
     }
     return { referer: u.origin + '/', origin: u.origin };
   } catch {
-    return { referer: 'https://luluvdo.com/', origin: 'https://luluvdo.com' };
+    return { referer: 'https://hanerix.com/', origin: 'https://hanerix.com' };
   }
 }
 
@@ -280,7 +388,6 @@ app.get('/api/voe', async (req, res) => {
     const o = originOf(req);
     if (result.mp4) result.proxied_mp4 = o + '/proxy?url=' + encodeURIComponent(result.mp4);
     result.proxied = o + '/proxy?url=' + encodeURIComponent(result.url);
-    // play endpoint for voe hls if needed later
     return res.json(result);
   } catch (e) {
     return res.status(500).json({ success: false, error: e.message });
@@ -295,7 +402,6 @@ app.get('/api/lulu', async (req, res) => {
     if (!result.success) return res.status(502).json(result);
     const o = originOf(req);
     result.proxied = o + '/proxy?url=' + encodeURIComponent(result.url);
-    // Manifest en 1 hop (recomendado)
     result.play = o + '/play/lulu?url=' + encodeURIComponent(String(embed));
     return res.json(result);
   } catch (e) {
@@ -303,39 +409,66 @@ app.get('/api/lulu', async (req, res) => {
   }
 });
 
-/**
- * Resolve embed + descarga master.m3u8 en LA MISMA request,
- * reescribe segmentos al /proxy y devuelve el playlist.
- * Evita 403 por IP distinta entre /api/lulu y /proxy.
- */
+app.get('/api/hgcloud', async (req, res) => {
+  const embed = req.query.url;
+  if (!embed) return res.status(400).json({ success: false, error: 'Falta ?url=' });
+  try {
+    const result = await resolveHgcloud(String(embed));
+    if (!result.success) return res.status(502).json(result);
+    const o = originOf(req);
+    result.proxied = o + '/proxy?url=' + encodeURIComponent(result.url);
+    result.play = o + '/play/hgcloud?url=' + encodeURIComponent(String(embed));
+    return res.json(result);
+  } catch (e) {
+    return res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 app.get('/play/lulu', async (req, res) => {
   const embed = req.query.url;
   if (!embed) return res.status(400).type('text').send('Falta ?url=');
-
   try {
     const resolved = await resolveLulu(String(embed));
     if (!resolved.success) {
       return res.status(502).type('text').send(resolved.error || 'resolve fail');
     }
-
     const upstream = await fetchUpstream(resolved.url, req);
     if (!upstream.ok) {
       const t = await upstream.text().catch(() => '');
-      return res
-        .status(upstream.status)
-        .type('text')
-        .send(`Upstream playlist ${upstream.status}: ${t.slice(0, 200)}`);
+      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${t.slice(0, 200)}`);
     }
-
     const text = await upstream.text();
     const rewritten = rewriteM3u8(text, resolved.url, originOf(req));
     cors(res);
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Access-Control-Allow-Origin', '*');
     return res.send(rewritten);
   } catch (e) {
-    return res.status(500).type('text').send('play/lulu error: ' + e.message);
+    return res.status(500).type('text').send('play/lulu: ' + e.message);
+  }
+});
+
+app.get('/play/hgcloud', async (req, res) => {
+  const embed = req.query.url;
+  if (!embed) return res.status(400).type('text').send('Falta ?url=');
+  try {
+    const resolved = await resolveHgcloud(String(embed));
+    if (!resolved.success) {
+      return res.status(502).type('text').send(resolved.error || 'resolve fail');
+    }
+    const upstream = await fetchUpstream(resolved.url, req);
+    if (!upstream.ok) {
+      const t = await upstream.text().catch(() => '');
+      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${t.slice(0, 200)}`);
+    }
+    const text = await upstream.text();
+    const rewritten = rewriteM3u8(text, resolved.url, originOf(req));
+    cors(res);
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(rewritten);
+  } catch (e) {
+    return res.status(500).type('text').send('play/hgcloud: ' + e.message);
   }
 });
 
@@ -348,23 +481,19 @@ app.get('/proxy', async (req, res) => {
   } catch {
     return res.status(400).send('URL inválida');
   }
-
   try {
     const upstream = await fetchUpstream(targetUrl.href, req);
     if (!upstream.ok && upstream.status !== 206) {
       const errText = await upstream.text().catch(() => '');
-      return res
-        .status(upstream.status)
-        .type('text')
-        .send(`Upstream ${upstream.status}: ${errText.slice(0, 200)}`);
+      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${errText.slice(0, 200)}`);
     }
-
     const ct = (upstream.headers.get('content-type') || '').toLowerCase();
     const isM3u8 =
       ct.includes('mpegurl') ||
       ct.includes('m3u8') ||
       targetUrl.pathname.includes('.m3u8') ||
-      targetUrl.href.includes('urlset/');
+      targetUrl.href.includes('urlset/') ||
+      targetUrl.pathname.endsWith('.txt');
 
     cors(res);
     res.status(upstream.status);
@@ -382,11 +511,9 @@ app.get('/proxy', async (req, res) => {
       res.removeHeader('Content-Length');
       return res.send(rewritten);
     }
-
     if (targetUrl.pathname.includes('.mp4') || targetUrl.href.includes('/engine/download')) {
       if (!ct.includes('video')) res.setHeader('Content-Type', 'video/mp4');
     }
-
     Readable.fromWeb(upstream.body).pipe(res);
   } catch (e) {
     if (!res.headersSent) res.status(500).type('text').send('Proxy error: ' + e.message);
@@ -395,9 +522,11 @@ app.get('/proxy', async (req, res) => {
 });
 
 app.get('/', (_req, res) => {
-  res.type('text').send(
-    'resolver-proxy-render\n\n/api/voe?url=\n/api/lulu?url=\n/play/lulu?url=  (m3u8 directo)\n/proxy?url=\n/health\n'
-  );
+  res
+    .type('text')
+    .send(
+      'resolver-proxy-render\n\n/api/voe\n/api/lulu\n/api/hgcloud\n/play/lulu\n/play/hgcloud\n/proxy\n/health\n'
+    );
 });
 
 app.listen(PORT, () => console.log('listening on', PORT));
