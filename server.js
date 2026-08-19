@@ -360,7 +360,138 @@ async function fetchUpstream(target, req) {
   if (req && req.headers.range) headers.Range = req.headers.range;
   return fetch(target, { method: 'GET', headers, redirect: 'follow' });
 }
+/**
+ * Reescribe el archivo .m3u8 para que TODAS las URLs (sub-playlists, llaves o segmentos .ts/.m4s)
+ * pasen por el proxy de Render con sus cabeceras correspondientes.
+ */
+function rewriteM3u8Proxied(body, baseUrl, originBase) {
+  const abs = (ref) => {
+    try {
+      return new URL(ref, baseUrl).href;
+    } catch {
+      return ref;
+    }
+  };
 
+  return body
+    .split('\n')
+    .map((line) => {
+      const t = line.trim();
+      
+      // Manejo de líneas de metadatos/comentarios e inyección de proxy en URIs de tags (e.g. #EXT-X-KEY)
+      if (!t || t.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/gi, (_, uri) => {
+          const fullUri = abs(uri);
+          return `URI="${originBase}/proxy?url=${encodeURIComponent(fullUri)}"`;
+        });
+      }
+
+      // Si es una línea de URL (absoluta o relativa), se convierte en URL absoluta y se enruta al /proxy
+      const fullSegmentUrl = /^https?:\/\//i.test(t) ? t : abs(t);
+      return `${originBase}/proxy?url=${encodeURIComponent(fullSegmentUrl)}`;
+    })
+    .join('\n');
+}
+
+// Endpoint para retransmitir manifiestos y segmentos (.ts / .m4s)
+app.get('/proxy', async (req, res) => {
+  const target = req.query.url;
+  if (!target) return res.status(400).type('text').send('Falta ?url=');
+
+  try {
+    const upstream = await fetchUpstream(String(target), req);
+    if (!upstream.ok) {
+      const t = await upstream.text().catch(() => '');
+      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${t.slice(0, 200)}`);
+    }
+
+    cors(res);
+    
+    // Pasar Content-Type y cabeceras de rango devueltas por el CDN de origen
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'no-store');
+
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+
+    // Si la respuesta es una sub-playlist (.m3u8), también la reescribimos
+    if (contentType.includes('mpegurl') || contentType.includes('x-mpegurl') || String(target).includes('.m3u8')) {
+      const text = await upstream.text();
+      const rewritten = rewriteM3u8Proxied(text, String(target), originOf(req));
+      return res.send(rewritten);
+    }
+
+    // Para segmentos binarios (.ts, .m4s), pipeamos el stream de Node.js al cliente
+    if (upstream.body) {
+      const reader = upstream.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(value);
+      }
+      return res.end();
+    } else {
+      const buffer = await upstream.arrayBuffer();
+      return res.send(Buffer.from(buffer));
+    }
+  } catch (e) {
+    return res.status(500).type('text').send('proxy: ' + e.message);
+  }
+});
+
+// --- Actualiza los handlers /play/* existentes para usar rewriteM3u8Proxied ---
+
+app.get('/play/lulu', async (req, res) => {
+  const embed = req.query.url;
+  if (!embed) return res.status(400).type('text').send('Falta ?url=');
+  try {
+    const resolved = await resolveLulu(String(embed));
+    if (!resolved.success) return res.status(502).type('text').send(resolved.error || 'resolve fail');
+
+    const upstream = await fetchUpstream(resolved.url, req);
+    if (!upstream.ok) {
+      const t = await upstream.text().catch(() => '');
+      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${t.slice(0, 200)}`);
+    }
+
+    const text = await upstream.text();
+    const rewritten = rewriteM3u8Proxied(text, resolved.url, originOf(req));
+    cors(res);
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(rewritten);
+  } catch (e) {
+    return res.status(500).type('text').send('play/lulu: ' + e.message);
+  }
+});
+
+app.get('/play/hgcloud', async (req, res) => {
+  const embed = req.query.url;
+  if (!embed) return res.status(400).type('text').send('Falta ?url=');
+  try {
+    const resolved = await resolveHgcloud(String(embed));
+    if (!resolved.success) return res.status(502).type('text').send(resolved.error || 'resolve fail');
+
+    const upstream = await fetchUpstream(resolved.url, req);
+    if (!upstream.ok) {
+      const t = await upstream.text().catch(() => '');
+      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${t.slice(0, 200)}`);
+    }
+
+    const text = await upstream.text();
+    const rewritten = rewriteM3u8Proxied(text, resolved.url, originOf(req));
+    cors(res);
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(rewritten);
+  } catch (e) {
+    return res.status(500).type('text').send('play/hgcloud: ' + e.message);
+  }
+});
 app.get('/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({
@@ -419,53 +550,8 @@ app.get('/api/hgcloud', async (req, res) => {
   }
 });
 
-app.get('/play/lulu', async (req, res) => {
-  const embed = req.query.url;
-  if (!embed) return res.status(400).type('text').send('Falta ?url=');
-  try {
-    const resolved = await resolveLulu(String(embed));
-    if (!resolved.success) {
-      return res.status(502).type('text').send(resolved.error || 'resolve fail');
-    }
-    const upstream = await fetchUpstream(resolved.url, req);
-    if (!upstream.ok) {
-      const t = await upstream.text().catch(() => '');
-      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${t.slice(0, 200)}`);
-    }
-    const text = await upstream.text();
-    const rewritten = rewriteM3u8Direct(text, resolved.url);
-    cors(res);
-    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
-    return res.send(rewritten);
-  } catch (e) {
-    return res.status(500).type('text').send('play/lulu: ' + e.message);
-  }
-});
 
-app.get('/play/hgcloud', async (req, res) => {
-  const embed = req.query.url;
-  if (!embed) return res.status(400).type('text').send('Falta ?url=');
-  try {
-    const resolved = await resolveHgcloud(String(embed));
-    if (!resolved.success) {
-      return res.status(502).type('text').send(resolved.error || 'resolve fail');
-    }
-    const upstream = await fetchUpstream(resolved.url, req);
-    if (!upstream.ok) {
-      const t = await upstream.text().catch(() => '');
-      return res.status(upstream.status).type('text').send(`Upstream ${upstream.status}: ${t.slice(0, 200)}`);
-    }
-    const text = await upstream.text();
-    const rewritten = rewriteM3u8Direct(text, resolved.url);
-    cors(res);
-    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
-    return res.send(rewritten);
-  } catch (e) {
-    return res.status(500).type('text').send('play/hgcloud: ' + e.message);
-  }
-});
+
 
 app.get('/play/direct', async (req, res) => {
   const target = req.query.url;
